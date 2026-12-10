@@ -23,7 +23,10 @@ primitive recovery gave no speed (60 -> 6: same ms per step). The kernel is limi
 
 Per history, data/hybrid/fast/<tier>/s<seed>/:
     frames.npz      rate (T, 8, S, S) float16, truth in counts/s per pixel per band (pipeline.ml.epochs EDGES);
-                    counts (T, 8, S, S) uint16, one simulated 40 ks Chandra exposure per frame; year (T,)
+                    counts (T, 8, S, S) uint16, one simulated Chandra observation per frame; year (T,)
+                    expo (T, S, S) uint16, exposure fraction x 65535 (chip edges, gaps, subarray strips: like the
+                    real sets' _exp.bin); livetime (T,) s. Set-ups are drawn from real observations
+                    (observe.RealObserver); each frame's set-up is in setups.json. --fixed-obs: old 40 ks frames.
     card.json       every random choice, plus tier, years, timing
     hero.png, timelapse.gif / .mp4   preview: truth | Chandra
 
@@ -59,6 +62,9 @@ def code_per_year(card):
     return px_per_yr(C_KMS, v.get("d_pc", 2000.0)) / ppc
 
 
+REAL_OBS = True  # real Chandra set-ups per frame (observe.RealObserver, 2026-12-10); --fixed-obs: the old 40 ks
+
+
 class DataFrames(g.Live):
     """generate.Live that also keeps every frame's truth rates and simulated counts as arrays."""
 
@@ -68,6 +74,8 @@ class DataFrames(g.Live):
         self.rates, self.counts, self.years = [], [], []
         self.nv = views
         self.extra = []  # views 1..: [view dict, sky, field, rng, rates, counts]
+        # Per view: a RealObserver (real set-ups, observe.py) and each frame's exposure fraction and set-up.
+        self.obsv = []  # per view: [RealObserver, rng, expo list, set-up list]
 
     def __call__(self, sim, t, info):
         from PIL import Image, ImageDraw
@@ -81,7 +89,7 @@ class DataFrames(g.Live):
         if self.i == self.frames // 2:
             self.mid = (r, y)
         rc = g._crop(r, self.h, out=2 * self.h)
-        c = self.obs(r, y, 4e4)
+        c = self._observe(0, r, y, self.sky0.nh)
         cc = g._crop(c, self.h, out=2 * self.h)
         self.rates.append(np.asarray(rc, dtype=np.float16))
         self.counts.append(np.clip(np.asarray(cc), 0, 65535).astype(np.uint16))
@@ -108,10 +116,31 @@ class DataFrames(g.Live):
                 v, sky, field, rng, ra, co = e
                 rv = field.add_to(sky.rate_state(C), y)
                 ra.append(np.asarray(rv, dtype=np.float16))
-                from pipeline.sim.observe import observe_torch
-                ep = dict(self.ep0, year=float(np.clip(y, 2000, 2025)), livetime=4e4)
-                cv = observe_torch(rng, rv, ep, nh=sky.nh)[0]
-                co.append(np.clip(cv.cpu().numpy() if torch.is_tensor(cv) else cv, 0, 65535).astype(np.uint16))
+                cv = self._observe(self.extra.index(e) + 1, rv, y, sky.nh)
+                co.append(np.clip(cv, 0, 65535).astype(np.uint16))
+
+    def _observe(self, view, rate, y, nh):
+        """One simulated Chandra frame of view `view`. REAL_OBS: a real set-up per frame (observe.RealObserver:
+        real chips, subarrays, frame times, livetimes, off-axis angles and background of one real programme), and
+        the exposure fraction is kept, since strips and chip edges are only readable with it. Otherwise the old
+        fixed 40 ks set-up."""
+        from pipeline.sim.observe import RealObserver, observe_torch
+        while len(self.obsv) <= view:
+            k = len(self.obsv)
+            rng = np.random.default_rng(self.card["seed"] * 7919 + 13 * k + 1)
+            self.obsv.append([RealObserver(rng), rng, [], []])
+        ob, rng, ex, su = self.obsv[view]
+        if REAL_OBS:
+            ep = ob.next(y)
+        else:
+            ep = dict(self.ep0, year=float(np.clip(y, 2000, 2025)), livetime=4e4)
+        out = observe_torch(rng, rate, ep, nh=nh)
+        c, e = out[0], out[1]
+        c = c.cpu().numpy() if torch.is_tensor(c) else c
+        ex.append(np.round(np.clip(e / max(ep["livetime"], 1.0), 0, 1) * 65535).astype(np.uint16))
+        su.append({k: ep[k] for k in ("instrument", "chips", "rows", "frametime", "livetime", "roll_deg", "tgt_px",
+                                      "bkg_scale", "like_obsid") if k in ep})
+        return c
 
     def _extra_setup(self, info):
         """More views of the same simulation: a new line of sight, absorption, spectrum, cooling, thermal share and
@@ -134,15 +163,18 @@ class DataFrames(g.Live):
 
     def finish(self):
         yr = np.array(self.years, dtype=np.float32)
-        jobs = [(self.out / "frames.npz", np.stack(self.rates), np.stack(self.counts))]
-        jobs += [(self.out / f"frames_v{k}.npz", np.stack(e[4]), np.stack(e[5])) for k, e in enumerate(self.extra, 1)]
+        jobs = [(self.out / "frames.npz", np.stack(self.rates), np.stack(self.counts), self.obsv[0])]
+        jobs += [(self.out / f"frames_v{k}.npz", np.stack(e[4]), np.stack(e[5]), self.obsv[k])
+                 for k, e in enumerate(self.extra, 1)]
         (self.out / "views.json").write_text(json.dumps([self.card["view"]] + [e[0] for e in self.extra], indent=1))
+        (self.out / "setups.json").write_text(json.dumps([o[3] for o in self.obsv]))
 
         def write():  # compressed, deflate level 1 (render.write_q: np.load reads it). Level 6 (np.savez_compressed)
             # took 2.7 s of one CPU core per view, as long as the whole simulation at the fast tier (2026-12-10).
             from pipeline.sim.hybrid.render import write_q
-            for f, r, c in jobs:
-                write_q(f, dict(rate=r, counts=c, year=yr), {})
+            for f, r, c, o in jobs:
+                live = np.array([u["livetime"] for u in o[3]], dtype=np.float32)
+                write_q(f, dict(rate=r, counts=c, year=yr, expo=np.stack(o[2]), livetime=live), {})
         if self.saver:
             self.saver.submit(write)
         else:
@@ -203,8 +235,11 @@ def main():
     ap.add_argument("--out", default="fast")
     ap.add_argument("--integ", default="mh", choices=["rk2", "vl2", "mh"], help="time integrator (mhd_cuda.INTEG); mh: MUSCL-Hancock, 1.25x faster per step and closer to the 224^3 answer at low resolution (2026-12-10)")
     ap.add_argument("--cfl", type=float, default=0.3, help="Courant number (backbone.CFL; 0.3 is the stability limit)")
+    ap.add_argument("--fixed-obs", action="store_true", help="old observation: one set-up per view, 40 ks every frame")
     ap.add_argument("--worker", type=int, default=-1, help=argparse.SUPPRESS)
     a = ap.parse_args()
+    global REAL_OBS
+    REAL_OBS = not a.fixed_obs
     seeds = list(range(a.first, a.last + 1))
     if a.worker < 0 and a.workers > 1:  # launch workers on interleaved seeds, wait for all
         t0 = time.time()

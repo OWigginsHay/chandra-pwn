@@ -24,7 +24,15 @@ ARCMIN_PX = 60 / 0.492
 CHIP = 1024
 GAP = 18
 DITHER = 33  # 16" box, px
-BKG = 2e-7 * np.array([1.5, 1.0, 0.8, 0.8, 1.0, 1.2, 1.5, 2.0])  # counts / s / px / band
+# Background, counts / s / px / band. Measured (realstats.py bkg, 2026-12-10, 199 observations, faintest 30% of
+# 32x32 blocks per chip): front-illuminated chips 4.0e-7 summed over the 8 bands (median), back-illuminated (5, 7)
+# ~3x more; field to field spread lognormal, sd ~0.9 (diffuse sky included). Band shape from the faintest half of
+# the chips (the particle background: rises with energy in these log-spaced bands). Was 2e-7 x [1.5 .. 2.0],
+# summing to 19.6e-7 and soft-heavy: ~4x too high.
+BKG_SHAPE = np.array([0.040, 0.058, 0.084, 0.138, 0.136, 0.149, 0.167, 0.228])
+BKG = 4.0e-7 * BKG_SHAPE
+BKG_BI = 3.0
+BKG_LOGSD = 0.9
 YEAR0, YEAR1 = 1999.6, 2026.9
 
 # Observing habits per kind, loosely matched to the real sets.
@@ -91,25 +99,112 @@ def schedule(rng, kind: str) -> list[dict]:
     return out
 
 
-def layout(instrument: str):
-    """Chips in focal-plane pixels with the aimpoint at (0, 0): list of (ccd id, x0, y0, back-illuminated)."""
-    if instrument == "I":
-        # 2x2 array I0..I3; aimpoint on I3, about 200 px from the inner corner.
-        chips = [(0, -CHIP - GAP / 2, GAP / 2, False), (1, GAP / 2, GAP / 2, False),
-                 (2, -CHIP - GAP / 2, -CHIP - GAP / 2, False), (3, GAP / 2, -CHIP - GAP / 2, False)]
-        aim = np.array([GAP / 2 + 200, -GAP / 2 - 200])
-    else:
-        # Row S0..S5 (ids 4..9); aimpoint on S3 (id 7), 200 px from its inner edge.
-        x0 = -3 * (CHIP + GAP)
-        chips = [(4 + i, x0 + i * (CHIP + GAP), -CHIP / 2, (4 + i) in (5, 7)) for i in range(6)]
-        aim = np.array([x0 + 3 * (CHIP + GAP) + 200, 0.0])
-    return [(c, x - aim[0], y - aim[1], b) for c, x, y, b in chips]
+# Whole focal plane in focal-plane pixels: the ACIS-I 2x2 (ids 0-3) above the ACIS-S row (ids 4-9), S2/S3 (6, 7)
+# under I2/I3. Aimpoints: I3 about 200 px from its inner corner; S3 200 px from its inner edge, mid-height. They are
+# 1812 px apart, the SIM_Z difference in the real headers (-233.6 vs -190.1 mm) at 24 um per pixel.
+_S_Y0 = -GAP / 2 - 200 - 1812 - CHIP / 2
+_FP = [(0, -CHIP - GAP / 2, GAP / 2), (1, GAP / 2, GAP / 2), (2, -CHIP - GAP / 2, -CHIP - GAP / 2),
+       (3, GAP / 2, -CHIP - GAP / 2)] + [(4 + i, GAP / 2 + (i - 3) * (CHIP + GAP), _S_Y0) for i in range(6)]
+_AIM = dict(I=(GAP / 2 + 200, -GAP / 2 - 200), S=(GAP / 2 + 200, _S_Y0 + CHIP / 2))
 
 
-def pointing(rng, n: int, roll_deg: float | None = None, instrument: str | None = None, tgt_px=None):
-    """Exposure fraction, CCD id, back-illuminated flag and off-axis angle (arcmin) on the n x n grid."""
+def layout(instrument: str, chips=None):
+    """Chips in focal-plane pixels with the aimpoint at (0, 0): list of (ccd id, x0, y0, back-illuminated).
+    chips: the ids switched on (default: the instrument's own array)."""
+    on = set(chips) if chips is not None else (set(range(4)) if instrument == "I" else set(range(4, 10)))
+    ax, ay = _AIM[instrument]
+    return [(c, x - ax, y - ay, c in (5, 7)) for c, x, y in _FP if c in on]
+
+
+def _on_chip(fx, fy, chips, rows):
+    """Is the focal-plane point (fx, fy) (aimpoint frame) inside a switched-on chip's read-out rows?"""
+    ok = np.zeros(np.shape(fx), bool)
+    for cid, x0, y0, _ in chips:
+        cx, cy = fx - x0, fy - y0
+        ok |= (cx >= 0) & (cx < CHIP) & (cy >= rows[0]) & (cy < rows[1])
+    return ok
+
+
+# Real observation set-ups (2026-12-10). real_setups.csv: one row per cached real observation (869, realstats.py
+# headers): instrument (from SIM_Z), chips on, subarray rows, frame time, livetime. 35% are subarrays (mostly 128
+# rows), median livetime 5.5 ks (1.2-90 ks, 5-95%); group: pointings within 15' (one sky region's programmes). OFFAXIS_Q: quantiles (every 2.5%) of the target's off-axis
+# angle in the real cut-out frames (frames_offaxis.csv, each of 13 sets weighted equally): median 0.4', 10% over
+# 6', 2.5% over 10'. Those far off-axis visits are the rare real frames that look badly blurred.
+OFFAXIS_Q = np.array([0.01, 0.08, 0.11, 0.12, 0.14, 0.16, 0.17, 0.19, 0.22, 0.24, 0.26, 0.28, 0.29, 0.31, 0.32, 0.35,
+                      0.37, 0.39, 0.42, 0.49, 0.52, 0.58, 0.64, 0.72, 0.88, 0.93, 1.05, 1.26, 1.4, 1.58, 1.64, 1.71,
+                      2.05, 2.42, 3.25, 3.92, 4.68, 6.44, 8.56, 10.1, 23.6])
+_SETUPS = None
+
+
+def real_setups():
+    global _SETUPS
+    if _SETUPS is None:
+        import csv
+        from pathlib import Path
+        with open(Path(__file__).with_name("real_setups.csv")) as f:
+            _SETUPS = [r for r in csv.DictReader(f) if float(r["livetime"]) > 300]
+    return _SETUPS
+
+
+def real_setup(rng, group: int | None = None) -> dict:
+    """One observation set-up drawn from the real ones (from one sky region's programmes if group is given), with
+    the target at a real off-axis angle on a switched-on chip, inside the subarray if there is one (the real sets
+    only hold frames with the target on a chip)."""
+    S = real_setups()
+    if group is not None:
+        S = [r for r in S if int(r["group"]) == group]
+    for _ in range(50):
+        r = S[int(rng.integers(len(S)))]
+        inst, on = r["inst"], [int(ch) for ch in r["chips"]]
+        rows = (int(r["firstrow"]) - 1, int(r["firstrow"]) - 1 + int(r["nrows"]))
+        chips = layout(inst, on)
+        for _ in range(20):
+            off = float(np.interp(rng.uniform(0, 1), np.linspace(0, 1, len(OFFAXIS_Q)), OFFAXIS_Q)) * ARCMIN_PX
+            a = rng.uniform(0, 2 * np.pi, 64)
+            fx, fy = off * np.cos(a), off * np.sin(a)
+            ok = np.flatnonzero(_on_chip(fx, fy, chips, rows))
+            if len(ok):
+                i = int(rng.choice(ok))
+                return dict(instrument=inst, chips=on, rows=rows, frametime=float(r["frametime"]),
+                            livetime=float(r["livetime"]), roll_deg=float(rng.uniform(0, 360)),
+                            tgt_px=[float(fx[i]), float(fy[i])], like_obsid=int(r["obsid"]),
+                            bkg_scale=float(np.exp(rng.normal(0, BKG_LOGSD))))
+    raise RuntimeError("no real set-up put the target on a chip")
+
+
+class RealObserver:
+    """One line of sight observed over the years, like one real target. Habits differ a lot between targets (M87:
+    89% subarrays, Tycho: none; field coverage follows), so it takes one real sky region's observations (group in
+    real_setups.csv: pointings within 15', 17 regions with 3 or more) and draws each epoch's set-up from them.
+    Monitoring programmes keep their set-up, so with chance p_keep an epoch repeats the last one (same chips, rows,
+    frame time, aim and background; roll drifts a few degrees; livetime within ~30%)."""
+
+    def __init__(self, rng, p_keep=0.5):
+        self.rng, self.p_keep, self.last = rng, p_keep, None
+        from collections import Counter
+        n = Counter(int(r["group"]) for r in real_setups())
+        groups = sorted(g for g, k in n.items() if k >= 3)
+        self.group = int(rng.choice(groups))
+
+    def next(self, year: float) -> dict:
+        rng = self.rng
+        if self.last is not None and rng.random() < self.p_keep:
+            ep = dict(self.last, roll_deg=(self.last["roll_deg"] + rng.normal(0, 3)) % 360,
+                      livetime=self.last["livetime"] * float(np.exp(rng.normal(0, 0.3))))
+        else:
+            ep = real_setup(rng, self.group)
+        self.last = ep
+        return dict(ep, year=float(np.clip(year, 2000, 2025)))
+
+
+def pointing(rng, n: int, roll_deg: float | None = None, instrument: str | None = None, tgt_px=None,
+             chips=None, rows=None):
+    """Exposure fraction, CCD id, back-illuminated flag and off-axis angle (arcmin) on the n x n grid.
+    chips: ids switched on (default: the instrument's array); rows: chip rows read out, (first, last + 1), for a
+    subarray (default all 1024)."""
     instrument = instrument or ("I" if rng.random() < 0.35 else "S")
-    chips = layout(instrument)
+    chips = layout(instrument, chips)
+    r0, r1 = rows if rows is not None else (0, CHIP)
     # Target offset from the aimpoint: mostly under half an arcminute, sometimes several arcminutes.
     tgt = np.asarray(tgt_px) if tgt_px is not None else (
         rng.normal(0, 0.2 * ARCMIN_PX, 2) if rng.random() < 0.8 else rng.normal(0, 3.0 * ARCMIN_PX, 2))
@@ -125,7 +220,7 @@ def pointing(rng, n: int, roll_deg: float | None = None, instrument: str | None 
     bi = np.zeros((n, n), bool)
     for cid, x0, y0, isbi in chips:
         cx, cy = fx - x0, fy - y0
-        inside = (cx >= 0) & (cx < CHIP) & (cy >= 0) & (cy < CHIP)
+        inside = (cx >= 0) & (cx < CHIP) & (cy >= r0) & (cy < r1)
         for col in rng.uniform(0, CHIP, rng.integers(0, 3)):  # bad columns
             inside &= np.abs(cx - col) > 1.0
         mask[inside] = 1
@@ -139,7 +234,10 @@ def pointing(rng, n: int, roll_deg: float | None = None, instrument: str | None 
 
 def psf_sigma_px(off_arcmin, band: int):
     """Works on numbers, numpy arrays and torch tensors."""
-    s_arcsec = (0.22 ** 2 + (0.1 * off_arcmin ** 1.9) ** 2) ** 0.5 * (1 + 0.15 * band / 7)
+    # Off-axis growth measured (realpsf.py, 2026-12-10): the Gaussian blur that turns each set's on-axis stack into
+    # a frame, 969 frames: median 1.5" at 3', 2" at 4.7', 3" at 6.5', 6" at 9.7', 11" at 14.5', > 20" past 15'.
+    # 0.08 off^1.9 follows it; was 0.1 off^1.9 (25% too wide).
+    s_arcsec = (0.22 ** 2 + (0.08 * off_arcmin ** 1.9) ** 2) ** 0.5 * (1 + 0.15 * band / 7)
     return s_arcsec / 0.492
 
 
@@ -174,7 +272,8 @@ def pinfo_roll(info: dict) -> float:
 def observe(rng, rate: np.ndarray, ep: dict, nh: float = 0.0):
     """rate [8, n, n] (photons/s/px, on-axis, at launch) -> arrays in the epochs.py layout + info."""
     n = rate.shape[-1]
-    frac, ccd, bi, off, pinfo = pointing(rng, n, ep.get("roll_deg"), ep.get("instrument"), ep.get("tgt_px"))
+    frac, ccd, bi, off, pinfo = pointing(rng, n, ep.get("roll_deg"), ep.get("instrument"), ep.get("tgt_px"),
+                                         ep.get("chips"), ep.get("rows"))
     exposure = frac * ep["livetime"]
     g_fi, g_bi = soft_gain(ep["year"]), soft_gain(ep["year"], bi=True)
     mu = np.zeros_like(rate)
@@ -184,7 +283,8 @@ def observe(rng, rate: np.ndarray, ep: dict, nh: float = 0.0):
         mu[b] = sky * np.where(bi, g_bi[b], g_fi[b])
     resid = rng.normal(0, 0.15, 2)
     mu = np.stack([nd_shift(m, resid, order=1, mode="constant") for m in mu])
-    mu = mu * exposure + BKG[:, None, None] * exposure
+    bk = BKG[:, None, None] * ep.get("bkg_scale", 1.0) * np.where(bi, BKG_BI, 1.0)[None]
+    mu = mu * exposure + bk * exposure
     # Readout streak: ACIS shifts each frame out row by row (~40 us a row) with no shutter, so every
     # source also lands, for 40 us, on every pixel of its chip column. Share per pixel = 40 us / frame
     # time: faint for most targets, a clear line for the Crab and other bright pulsars.
@@ -328,7 +428,8 @@ def observe_torch(rng, rate, ep: dict, nh: float = 0.0, device: str = "cuda"):
     rate_t = torch.as_tensor(np.asarray(rate, np.float32) if not torch.is_tensor(rate) else rate,
                              device=device, dtype=torch.float32)
     n = rate_t.shape[-1]
-    frac, ccd, bi, off, pinfo = pointing(rng, n, ep.get("roll_deg"), ep.get("instrument"), ep.get("tgt_px"))
+    frac, ccd, bi, off, pinfo = pointing(rng, n, ep.get("roll_deg"), ep.get("instrument"), ep.get("tgt_px"),
+                                         ep.get("chips"), ep.get("rows"))
     exposure = frac * ep["livetime"]
     g_fi, g_bi = soft_gain(ep["year"]), soft_gain(ep["year"], bi=True)
     bi_t = torch.as_tensor(bi, device=device)
@@ -362,7 +463,8 @@ def observe_torch(rng, rate, ep: dict, nh: float = 0.0, device: str = "cuda"):
     resid = rng.normal(0, 0.15, 2)
     mu = _t_shift(mu, float(resid[0]), float(resid[1]))
     exp_t = torch.as_tensor(exposure.astype(np.float32), device=device)
-    mu = mu * exp_t + torch.as_tensor(BKG.astype(np.float32), device=device)[:, None, None] * exp_t
+    bk = torch.as_tensor(BKG.astype(np.float32), device=device)[:, None, None] * float(ep.get("bkg_scale", 1.0))
+    mu = mu * exp_t + bk * torch.where(bi_t, BKG_BI, 1.0)[None] * exp_t
     t_row = 40e-6 / ep["frametime"]
     if float(mu.max()) * t_row * n > 0.05:
         ang = np.degrees(pinfo_roll(pinfo))
