@@ -1,0 +1,286 @@
+= PWN simulator: system map (C4 style)
+:toc: macro
+:revdate: 2026-12-08
+
+This map shows what runs when one synthetic sky is built, how physical each part is, and where the hot fixes sit.
+It has 4 levels: context, containers, components, then a list of every hot fix.
+
+toc::[]
+
+== Legend
+
+Every box carries one tag for its method and one for its dimension.
+
+[cols="1,4"]
+|===
+| Tag | Meaning
+
+| `SOLVE`    | Solves equations of motion on a grid each build. Results are emergent.
+| `ANALYTIC` | Closed-form physics from a paper (a formula, no grid).
+| `RIDE`     | Passive: carried by a solved flow, but never pushes back on it.
+| `DRAWN`    | A shape drawn from parameters. Its form comes from papers, its numbers are tuned.
+| `CALIB`    | A number set by matching real Chandra images, not by physics.
+| `HACK`     | A stand-in or visual fix for physics we do not model. Listed in section 5.
+| `OFFLINE`  | Precomputed once, then sampled.
+| `3D` `2D` `1D` `0D` | Dimension of the model. 0D is a single number or point.
+|===
+
+Complexity: lines of code (LOC) and the build or render time measured on the RTX 3090.
+
+== Level 1: context
+
+....
+ +---------------------+        +-------------------------------+        +------------------+
+ |  Chandra archive    |        |  PWN simulator  (this map)    |        |  ML training     |
+ |  real event files   |        |  pipeline/sim, ~7,700 LOC     |        |  pipeline/ml     |
+ |  Crab, Vela, B1509  |        |                               |        |                  |
+ +----------+----------+        |  kind:seed -> sky -> epochs   |        |  pretrains on    |
+            |                   |  deterministic rebuild        +------->+  synthetic sets, |
+            | real sets         |  (seeded torch + numpy)       | sim-*  |  then real sets  |
+            v                   +---------------+---------------+  sets  +------------------+
+ +---------------------+                        ^
+ |  Calibration        |   metrics: sharpness,  |
+ |  calibrate.py,      +------------------------+
+ |  torus_metrics.py   |   wisps, hardness, r50, torus, variability
+ +---------------------+
+....
+
+== Level 2: containers
+
+....
+ +==============================================================================================+
+ |  make_sky(kind, seed)  ->  sky.py, 1,780 LOC                                                 |
+ |                                                                                              |
+ |  +-------------------------+   +-------------------------+   +----------------------------+  |
+ |  | A. Archetype & evolution|   | B. Live solvers         |   | C. Drawn emission layers   |  |
+ |  |    ANALYTIC 0D          |   |    SOLVE 3D + RIDE 3D   |   |    DRAWN 2D/3D + CALIB     |  |
+ |  |    evolve.py  150 LOC   |   |    ~2,000 LOC           |   |    inside sky.py           |  |
+ |  |    pick kind, age, Edot,|-->|    nebula flow,         |-->|    pulsar, knot, tori,     |  |
+ |  |    size, R_ts, standoff |   |    haze field lines,    |   |    wisps, inner jets,      |  |
+ |  +-------------------------+   |    3D outer jets        |   |    clumps, bow shock,      |  |
+ |                                +-------------------------+   |    remnants, field stars   |  |
+ |  +-------------------------+               |                 +-------------+--------------+  |
+ |  | D. Offline libraries    |               v                               v                 |
+ |  |    OFFLINE              |   +---------------------------------------------------------+   |
+ |  |    mhd3d.py  MHD 128^3  |-->| E. Canvas: splat points -> 8 energy bands per frame     |   |
+ |  |    spectra tables       |   |    sky.Canvas, GPU splat + blur. Crab: 149 ms a frame   |   |
+ |  +-------------------------+   +----------------------------+----------------------------+   |
+ +==============================================================================================+
+                                                                |
+                                                                v
+ +----------------------------------------------------------------------------------------------+
+ | F. Instrument model   observe.py 310 LOC, spectra.py 120 LOC                                 |
+ |    Chandra blur, ACIS response, absorption, photon counts, readout streak, epochs 1999-2027  |
+ |    Not physics of the nebula. Stays in any redesign.                                         |
+ +----------------------------------------------------------------------------------------------+
+....
+
+Gallery build: 102 s for 7 skies, all stages.
+
+== Level 3: components
+
+=== B. Live solvers: the only emergent parts
+
+....
+ +---------------------------------------------------------------------------------------------+
+ | B1. Nebula flow          nebflow.py 500 LOC                         SOLVE 3D               |
+ |     Newtonian hydro, gamma 5/3, 96^3 box round the whole nebula. Fused CUDA kernel.        |
+ |     In:  wind injected at the termination shock, light jets, ejecta shell (tracer),        |
+ |          stirring of the shock (6 random axes, Camus 2009).                                |
+ |     Out: velocity field per snapshot, displacement maps, ejecta tracer.                    |
+ |     Missing: magnetic force, relativity (real gamma 4/3), radiative cooling.               |
+ +-------------------+-------------------------------------------------------------------------+
+                     | velocity field
+                     v
+ +---------------------------------------------------------------------------------------------+
+ | B2. Haze field lines     fieldlines.py 225 LOC                      RIDE 3D               |
+ |     Flux tubes carried by B1's flow. Field grows with stretching (B ~ rho l / m, frozen-in).|
+ |     Electrons cool along each tube: tau = integral of B^2 dt. Gives haze light + softening.|
+ |     Field never acts on the gas: no pinch, no kink, no magnetic pressure.                  |
+ +-------------------+-------------------------------------------------------------------------+
+                     | crosswind (mean flow across each jet)
+                     v
+ +---------------------------------------------------------------------------------------------+
+ | B3. Outer jets           jet3d_sky.py 320 LOC, hydro3d(_fused).py 1,000 LOC  SOLVE 3D      |
+ |     One box per outer jet, 128-256 cells long. 1.4-10 s per jet.                           |
+ |     free:     dense jet (2-4x gas) + driven turbulence (0.25 v_j) -> bends, knots, fraying |
+ |     confined: light jet into a dense cloud -> splash, heated gas (B1509 / RCW 89)          |
+ |     Missing: magnetic field (stand-in: heavy jet), relativity, the nebula edge (hook off). |
+ +---------------------------------------------------------------------------------------------+
+
+ Unused in production: amr3d.py (AMR jet solver, 920 LOC), hydro2d.py / hydro_fast.py /
+ hydro_cuda.py (2D and early 3D solvers, 1,130 LOC, kept as building blocks and tests).
+....
+
+=== C. Drawn emission layers: where most of the picture comes from
+
+[cols="2,1,1,4"]
+|===
+| Component | Tags | Dim | Physics behind it, and what is tuned
+
+| Pulsar point
+| ANALYTIC
+| 0D
+| Point source, power law plus thermal. Share tuned.
+
+| Inner knot + bursts
+| DRAWN CALIB
+| 0D
+| Knot beside the pulsar (Porth 2013). Burst rate, decay and the Crab X-ray limit tuned.
+
+| Tori / rings
+| DRAWN CALIB
+| 3D ring, projected
+| Equatorial flow past the shock. Doppler boosting and light-travel delay are ANALYTIC. Ring wobble modes m = 1-8, width, beads tuned to Crab and Vela.
+
+| Beads on rings
+| DRAWN CALIB
+| 3D ring
+| Separate blobs for strong fields (Vela has few). Rate tuned to images.
+
+| Wisps
+| DRAWN
+| 3D shells
+| Move out at 0.3-0.5c and slow down (Camus 2009). Born from a random clock, not from shock motion.
+
+| Inner jets
+| DRAWN
+| 2D curve
+| Bright, narrow, knotted. Sine-curve shape. Joins B3 at a fixed point: a visible seam.
+
+| Outer jets (no sim)
+| DRAWN
+| 2D curve
+| Ballistic whip (Durant 2013), wind push, kink waves. Used when a sky has no 3D jet.
+
+| Haze texture
+| OFFLINE DRAWN
+| 3D sampled
+| Turbulent field from the MHD library (D), wrapped round the spin axis. Real MHD, but not this nebula's.
+
+| Halo / outer nebula / relic trail
+| DRAWN CALIB
+| 3D blobs
+| Faint outer light, crushed-nebula trail (Vela X). Shares tuned.
+
+| Clumps (heated gas)
+| DRAWN
+| 3D points
+| Thermal knots. When B3 runs, B3 makes them instead.
+
+| Wall (RCW 89 style)
+| DRAWN
+| 2D plane
+| Where a confined jet stops. Placement random.
+
+| Bow shock (whole object)
+| DRAWN ANALYTIC
+| 3D surface
+| Wilkin 1996 shell, standoff from Olmi 2023, tail, clumps, escape filament, jets with cap and sheets (Barkov 2019). All drawn.
+
+| Remnants (Cas A, Kepler, Tycho)
+| DRAWN
+| 3D points
+| Ejecta knots by element mix. Shapes and counts tuned.
+
+| Field sources
+| DRAWN
+| 0D
+| Background stars and AGN.
+|===
+
+== Level 4: hot fixes and stand-ins
+
+These are the places where a number or a trick stands in for physics we do not simulate.
+Each one is a candidate to disappear in a relativistic MHD (RMHD) redesign.
+
+[cols="3,1,4,1"]
+|===
+| Fix | Tag | Why it exists | Gone with RMHD?
+
+| Jets 2-4x denser than the gas | HACK | Stands in for the magnetic pinch that keeps real jets narrow | Yes
+| Driven turbulence 0.25 v_j round jets | HACK CALIB | B1 eddies never reach the jet box. 0.25 picked by eye | Yes
+| Jet burn-off tracer exp(-t / tau) | HACK | Stands in for electron cooling in the jet | Yes, with a particle tracer
+| Max 0.5 box crossings per year | HACK | Compute cap. Fast jets evolve slower than real | Partly
+| Inner/outer jet hand-off at a1 | HACK | Two models joined. Seam visible | Yes
+| Newtonian gas, gamma 5/3 | HACK | Real nebula plasma is relativistic, gamma 4/3 | Yes
+| B^2 taken proportional to pressure in jets | HACK | No field in B3 | Yes
+| Haze share x5.55 | CALIB | Matches Crab line profile | Partly
+| Cooling index cap 1.1-3, line blur 1 cell, face fade 2 | CALIB HACK | Grid faces and over-dark haze | Partly
+| Ejecta density x10 | CALIB | Matches Crab expansion 0.1-0.2% a year (Nugent 1998) | No, still a choice
+| Ejecta pressure x1.5 (crushed) | CALIB | Vela size | No, still a choice
+| Mixing run capped at 4 crossings | HACK | Compute | Partly
+| Density floor F = 5/3 | HACK | Numerical: keeps sound speed below c | Yes, RMHD handles it
+| Wisps on a random clock | HACK | No shock dynamics in the drawn layer | Yes
+| Bow-shock jet cap, sheet, ripple sizes | HACK | Guesses, no solver | Yes, with a moving-pulsar run
+| Torus beads, ring modes, knot bursts | CALIB | Matched to images | Mostly
+|===
+
+== Count
+
+* *Live solvers:* 3 (B1, B2, B3). Only B1 and B3 solve equations, and B2 rides on B1.
+* *Offline physics:* 1 (the MHD turbulence library).
+* *Analytic physics:* evolution, standoff, Doppler boosting, light-travel delay.
+* *Drawn layers:* 13, most of the image.
+* *Hot fixes and stand-ins:* 16.
+* *Instrument model:* 1. It stays in any redesign.
+
+== What a single RMHD solver would replace
+
+....
+ today                                          one RMHD box (proposed, 128-320^3)
+ -----                                          ----------------------------------
+ B1 nebula flow  (hydro)          ----+
+ B2 field lines  (ride-along)     ----+
+ B3 outer jets   (hydro, x2)      ----+------>  3D relativistic MHD, gamma 4/3, toroidal field,
+ C  tori, wisps, inner/outer jets ----+         particle tracer for cooling and X-ray light.
+ hot fixes 1-7, 13-14             ----+         Torus, jets, kinks, wisps emergent (Porth 2013/2014).
+
+ stays: knot and sub-cell detail (drawn), bow shock until a moving-pulsar run, remnants,
+        field sources, instrument model, calibration metrics.
+....
+
+Estimated cost per sky: 2-5 min at 160^3, 30-60 min at 320^3 (guess: our hydro speed of ~2e9 cell-updates/s, divided by 5-10 for RMHD).
+
+== Proposed: the simplest hybrid (2 systems)
+
+Goal: fast, mass-producible skies whose structure is emergent where it matters, with drawn detail only below
+the grid scale. Status: design, not built. Costs are guesses until a prototype measures them.
+
+....
+ +=============================================================================================+
+ | SYSTEM 1: PHYSICS BACKBONE   (one solver, run once per "object", minutes)          SOLVE 3D |
+ |                                                                                             |
+ |   3D relativistic MHD, gamma 4/3, toroidal + turbulent field, ejecta round the nebula.      |
+ |   Two nested grids, same code:                                                              |
+ |     coarse  128^3  whole nebula + ejecta wall          (haze, outline, outer jets, relic)   |
+ |     fine    128^3  4x finer box round the shock        (torus, wisps, jet base, kinks)      |
+ |   Electron tracers: injected at the termination shock, cooled by synchrotron (B^2) and      |
+ |   expansion. They carry each cell's electron energy spectrum N(E).                          |
+ |   Boundary conditions pick the archetype:                                                   |
+ |     still ejecta -> young PWN (Crab)   reverse shock -> crushed (Vela)                      |
+ |     moving gas   -> bow shock          dense cloud   -> confined jet (B1509 / RCW 89)       |
+ |                                                                                             |
+ |   Output: 4D cube (3D x time) of rho, v, B, N(E). Stored once, rendered many times.         |
+ +==============================================+==============================================+
+                                                | cube
+                                                v
+ +=============================================================================================+
+ | SYSTEM 2: RENDERER   (cheap, per sky, seconds)                         ANALYTIC + DRAWN    |
+ |                                                                                             |
+ |   1. Emissivity per cell per Chandra band: j ~ N(E) |B_perp|^((p+1)/2), Doppler boost from v, |
+ |      light-travel delay. Soft/hard emerge from cooling (no colour tuning).                  |
+ |   2. Sub-grid detail, only below one cell: turbulent field texture from the MHD library,     |
+ |      scaled by the backbone's local B and turbulence; knot and pulsar as analytic points.   |
+ |   3. View: inclination, position angle, distance, time window, absorption NH.               |
+ |   4. Chandra model (observe.py, unchanged): blur, response, counts, epochs.                 |
+ |   Also free: polarisation maps (B direction is known), photon-index maps.                   |
+ +=============================================================================================+
+
+ Retired: nebflow, fieldlines, hydro3d jet boxes, drawn tori/wisps/jets, hot fixes 1-7 and 13-15.
+ Kept drawn: remnants (Cas A etc.), field sources. Kept: calibration metrics as the acceptance test.
+....
+
+Mass production. Ideal MHD has no built-in scale, so one backbone run can be rescaled in size and time, then
+viewed from many angles, distances and time windows. Radiation is computed in System 2, so the same run can
+be rendered with different field strengths and cooling. Estimate: 10-50 distinct skies per run (guess).

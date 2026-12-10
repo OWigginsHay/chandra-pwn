@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PWN volume viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 13px system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #ui { position: absolute; left: 10px; top: 10px; background: rgba(20,20,24,0.85); padding: 10px 12px; border-radius: 8px;
+        display: grid; grid-template-columns: auto 180px auto; gap: 6px 8px; align-items: center; }
+  #ui label { color: #aaa; }
+  #ui .v { color: #eee; min-width: 54px; font-variant-numeric: tabular-nums; }
+  #bar { position: absolute; left: 10px; right: 10px; bottom: 10px; display: flex; gap: 10px; align-items: center;
+         background: rgba(20,20,24,0.85); padding: 8px 12px; border-radius: 8px; }
+  #bar input[type=range] { flex: 1; }
+  button, select { background: #2a2a30; color: #eee; border: 1px solid #444; border-radius: 5px; padding: 3px 9px; }
+  #msg { position: absolute; right: 12px; top: 10px; color: #aaa; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <label>Run</label><select id="run"></select><span></span>
+  <label>Mode</label>
+  <select id="mode">
+    <option value="0">X-ray, integrated (like Chandra)</option>
+    <option value="1">X-ray, brightest along ray</option>
+    <option value="2">Density</option>
+    <option value="3">X-ray + density</option>
+  </select><span></span>
+  <label>Exposure</label><input id="exp" type="range" min="-4" max="3" step="0.05" value="0"><span class="v" id="expv"></span>
+  <label>Range</label><input id="rng" type="range" min="1" max="6" step="0.1" value="3"><span class="v" id="rngv"></span>
+  <label>Cut-away</label><input id="cut" type="range" min="-1" max="1" step="0.01" value="1"><span class="v" id="cutv"></span>
+  <label>Quality</label><input id="q" type="range" min="64" max="768" step="32" value="320"><span class="v" id="qv"></span>
+  <label>Smooth time</label><input id="interp" type="checkbox" checked><span></span>
+  <label>Spin axis</label><input id="axis" type="checkbox" checked><span></span>
+</div>
+<div id="msg"></div>
+<div id="bar">
+  <button id="play">Play</button>
+  <select id="speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option><option value="4">4x</option></select>
+  <input id="time" type="range" min="0" max="0" step="0.001" value="0">
+  <span class="v" id="tv"></span>
+</div>
+<script>
+"use strict";
+// Volumes come from viewer/export.py: RG8, x fastest; R = log X-ray emissivity, G = log density, each 0..1 over a
+// fixed number of decades. Rendering is emission-only for X-rays (the nebula is optically thin).
+const $ = id => document.getElementById(id);
+const cv = $("c"), gl = cv.getContext("webgl2", { antialias: false, premultipliedAlpha: false });
+if (!gl) document.body.innerHTML = "<p style='padding:20px'>WebGL2 is not available in this browser.</p>";
+
+const VS = `#version 300 es
+in vec2 p; out vec2 uv; void main() { uv = p; gl_Position = vec4(p, 0., 1.); }`;
+const FS = `#version 300 es
+precision highp float; precision highp sampler3D;
+in vec2 uv; out vec4 o;
+uniform sampler3D A, B; uniform float mixT, aspect, expo, range, cut, decE, decR; uniform int steps, mode, showAxis;
+uniform vec3 eye, fw, rt, up, axis;
+vec3 inferno(float t) {  // compact fit of the inferno colour map
+  t = clamp(t, 0., 1.);
+  vec3 c0 = vec3(0.0002, 0.0016, -0.0194), c1 = vec3(0.1065, 0.5639, 3.9327), c2 = vec3(11.6025, -3.9729, -15.9424),
+       c3 = vec3(-41.704, 17.4364, 44.3541), c4 = vec3(77.1629, -33.4023, -81.8073), c5 = vec3(-71.3194, 32.6261, 73.2095),
+       c6 = vec3(25.1311, -12.2427, -23.0703);
+  return clamp(c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * (c5 + t * c6))))), 0., 1.);
+}
+vec2 box(vec3 ro, vec3 rd) {
+  vec3 inv = 1. / rd, t0 = (-1. - ro) * inv, t1 = (1. - ro) * inv, mn = min(t0, t1), mx = max(t0, t1);
+  return vec2(max(max(mn.x, mn.y), mn.z), min(min(mx.x, mx.y), mx.z));
+}
+void main() {
+  vec3 rd = normalize(fw * 1.8 + rt * uv.x * aspect + up * uv.y), ro = eye;
+  vec2 tb = box(ro, rd);
+  vec3 col = vec3(0.);
+  if (tb.y > max(tb.x, 0.)) {
+    float t = max(tb.x, 0.), ds = (tb.y - t) / float(steps), Ie = 0., Ir = 0., Mx = 0.;
+    for (int i = 0; i < 1024; i++) {
+      if (i >= steps) break;
+      vec3 pp = ro + rd * (t + (float(i) + 0.5) * ds);
+      if (dot(pp, normalize(rt + 1e-6)) > cut) continue;  // cut-away plane, faces the viewer's right
+      vec3 tc = pp * 0.5 + 0.5;
+      vec2 s = mix(texture(A, tc).rg, texture(B, tc).rg, mixT);
+      float e = s.r > 0.002 ? pow(10., (s.r - 1.) * decE) : 0.;
+      float r = s.g > 0.002 ? pow(10., (s.g - 1.) * decR) : 0.;
+      Ie += e * ds; Ir += r * ds; Mx = max(Mx, s.r);
+    }
+    // Display: log of the ray integral, 'range' decades below the exposure point.
+    float le = Ie > 0. ? (log(Ie) / log(10.) + 1.3 + expo) / range + 1. : 0.;
+    float lr = Ir > 0. ? (log(Ir) / log(10.) + 0.8 + expo) / range + 1. : 0.;
+    if (mode == 0) col = inferno(le);
+    else if (mode == 1) col = inferno((Mx - 1.) * decE / range + 1. + expo / range);
+    else if (mode == 2) col = vec3(0.35, 0.55, 1.) * clamp(lr, 0., 1.);
+    else col = inferno(le) + vec3(0.1, 0.25, 0.6) * clamp(lr, 0., 1.) * 0.7;
+  }
+  if (showAxis == 1) {  // spin axis through the pulsar: distance from the ray to the line
+    float b = dot(rd, axis), dd = dot(rd, ro), e = dot(axis, ro), den = max(1. - b * b, 1e-6);
+    float tr = (b * e - dd) / den, sa = (e - b * dd) / den;  // closest points: ray parameter, axis parameter
+    float d = length(ro + tr * rd - sa * axis);
+    if (tr > 0. && abs(sa) < 0.7 && d < 0.0025 * tr) col = mix(col, vec3(0.3, 1., 0.5), 0.5);
+  }
+  o = vec4(pow(col, vec3(1. / 1.1)), 1.);
+}`;
+
+function sh(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+const U = {};
+for (const n of ["A", "B", "mixT", "aspect", "expo", "range", "cut", "decE", "decR", "steps", "mode", "showAxis", "eye", "fw", "rt", "up", "axis"])
+  U[n] = gl.getUniformLocation(prog, n);
+const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, "p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+gl.uniform1i(U.A, 0); gl.uniform1i(U.B, 1);
+
+// Camera: orbit around the origin.
+let yaw = 0.6, pitch = 0.35, dist = 3.2, dirty = true;
+let drag = null;
+cv.addEventListener("pointerdown", e => { drag = [e.clientX, e.clientY]; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener("pointerup", () => drag = null);
+cv.addEventListener("pointermove", e => {
+  if (!drag) return;
+  yaw -= (e.clientX - drag[0]) * 0.006; pitch = Math.max(-1.55, Math.min(1.55, pitch + (e.clientY - drag[1]) * 0.006));
+  drag = [e.clientX, e.clientY]; dirty = true;
+});
+cv.addEventListener("wheel", e => { dist = Math.max(0.3, Math.min(8, dist * Math.exp(e.deltaY * 0.001))); dirty = true; e.preventDefault(); }, { passive: false });
+
+let run = null, tex = [], meta = null, tcur = 0, playing = false, last = 0, token = 0;
+function setMsg(s) { $("msg").textContent = s; }
+
+async function loadRun(name) {
+  const my = ++token;
+  tex.forEach(t => t && gl.deleteTexture(t)); tex = []; playing = false; $("play").textContent = "Play";
+  meta = await (await fetch(`../../../../data/hybrid/${name}/vol/vol.json`)).json();
+  if (my !== token) return;
+  const m = meta.m;
+  $("time").max = meta.frames - 1; $("time").value = 0; tcur = 0;
+  for (let i = 0; i < meta.frames; i++) {
+    setMsg(`loading ${name}: ${i + 1}/${meta.frames}`);
+    const buf = await (await fetch(`../../../../data/hybrid/${name}/vol/vol_${String(i).padStart(3, "0")}.bin`)).arrayBuffer();
+    if (my !== token) return;
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_3D, t);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RG8, m, m, m, 0, gl.RG, gl.UNSIGNED_BYTE, new Uint8Array(buf));
+    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_3D, p, gl.LINEAR);
+    for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, p, gl.CLAMP_TO_EDGE);
+    tex.push(t); dirty = true;
+  }
+  setMsg(`${name}: ${meta.frames} frames, ${m}³, source ${meta.source}`);
+}
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (playing && tex.length > 1) {
+    tcur += dt * 6 * parseFloat($("speed").value);  // 6 frames per second at 1x
+    if (tcur > tex.length - 1) tcur = 0;
+    $("time").value = tcur; dirty = true;
+  }
+  const w = cv.clientWidth * devicePixelRatio, h = cv.clientHeight * devicePixelRatio;
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; dirty = true; }
+  if (dirty && tex.length) {
+    dirty = false;
+    const i0 = Math.min(Math.floor(tcur), tex.length - 1), i1 = Math.min(i0 + 1, tex.length - 1);
+    const f = $("interp").checked ? tcur - i0 : 0;
+    gl.viewport(0, 0, w, h);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, tex[i0]);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_3D, tex[i1]);
+    const cp = Math.cos(pitch), eye = [dist * cp * Math.sin(yaw), dist * Math.sin(pitch), dist * cp * Math.cos(yaw)];
+    const fw = eye.map(v => -v / dist), rt0 = [fw[2], 0, -fw[0]], rl = Math.hypot(...rt0) || 1, rt = rt0.map(v => v / rl);
+    const up = [rt[1] * fw[2] - rt[2] * fw[1], rt[2] * fw[0] - rt[0] * fw[2], rt[0] * fw[1] - rt[1] * fw[0]];
+    // Data axes are x, y, z; the screen's 'up' is y here, so the volume (x,y,z) maps to texture (x,y,z) directly.
+    gl.uniform3fv(U.eye, eye); gl.uniform3fv(U.fw, fw); gl.uniform3fv(U.rt, rt); gl.uniform3fv(U.up, up);
+    gl.uniform3fv(U.axis, meta.axis || [0, 0, 1]);
+    gl.uniform1f(U.mixT, f); gl.uniform1f(U.aspect, w / h);
+    gl.uniform1f(U.expo, parseFloat($("exp").value)); gl.uniform1f(U.range, parseFloat($("rng").value));
+    gl.uniform1f(U.cut, parseFloat($("cut").value) * 1.75);
+    gl.uniform1f(U.decE, meta.scale.em_decades); gl.uniform1f(U.decR, meta.scale.rho_decades);
+    gl.uniform1i(U.steps, parseInt($("q").value)); gl.uniform1i(U.mode, parseInt($("mode").value));
+    gl.uniform1i(U.showAxis, $("axis").checked ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    const tt = meta.times[i0] + f * ((meta.times[i1] ?? meta.times[i0]) - meta.times[i0]);
+    $("tv").textContent = `t ${tt.toFixed(2)} (frame ${i0 + 1}/${meta.frames})`;
+  }
+  requestAnimationFrame(frame);
+}
+
+for (const id of ["exp", "rng", "cut", "q", "mode", "interp", "axis"]) $(id).addEventListener("input", () => {
+  dirty = true;
+  $("expv").textContent = (+$("exp").value).toFixed(2); $("rngv").textContent = (+$("rng").value).toFixed(1) + " dex";
+  $("cutv").textContent = +$("cut").value >= 1 ? "off" : (+$("cut").value).toFixed(2); $("qv").textContent = $("q").value;
+});
+$("exp").dispatchEvent(new Event("input"));
+$("time").addEventListener("input", () => { tcur = parseFloat($("time").value); dirty = true; });
+$("play").addEventListener("click", () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; });
+addEventListener("keydown", e => { if (e.code === "Space") { $("play").click(); e.preventDefault(); } });
+$("run").addEventListener("change", () => loadRun($("run").value));
+
+(async () => {
+  const runs = await (await fetch("../../../../data/hybrid/viewer_index.json")).json();
+  for (const r of runs) $("run").add(new Option(r, r));
+  const want = new URLSearchParams(location.search).get("run");
+  if (want && runs.includes(want)) $("run").value = want;
+  requestAnimationFrame(frame);
+  await loadRun($("run").value);
+})().catch(e => setMsg("error: " + e.message));
+</script>
+</body>
+</html>

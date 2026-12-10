@@ -1,0 +1,18 @@
+# data and environments (large, local)
+data/
+.venv/
+web/node_modules/
+web/dist/
+__pycache__/
+*.pyc
+# working material and local tool settings
+handoff/
+.claude/
+# binary outputs
+*.pt
+*.npz
+*.npy
+*.zip
+*.ncu-rep
+*.gif
+*.mp4
