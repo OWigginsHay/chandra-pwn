@@ -1,0 +1,5 @@
+{"name": "onaxis_vs_offaxis",
+ "about": "X: real set-ups with the target 4 or more arcmin off-axis (the badly blurred visits). Y: an on-axis 40 ks ACIS-S3 frame of the same sky.",
+ "streams": {
+  "x": {"kind": "chandra", "setup": "real", "offaxis_min": 4},
+  "y": {"kind": "chandra", "setup": "onaxis"}}}

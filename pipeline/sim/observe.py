@@ -421,7 +421,13 @@ def _psf_batched(rate_t, off_t, o_lo, o_hi, nh, bi_t, g_fi, g_bi):
 
 
 def observe_torch(rng, rate, ep: dict, nh: float = 0.0, device: str = "cuda"):
-    """Same as observe(), on a torch device. rate: numpy [8, n, n] or a tensor."""
+    """Same as observe(), on a torch device. rate: numpy [8, n, n] or a tensor.
+
+    Effects can be switched off per epoch for idealised streams (streams.py), all on by default:
+    ep["psf"] (blur, dust halo, wings), ep["gain"] (soft response fading), ep["resid"] (registration error),
+    ep["bkg"] (background), ep["streak"] (readout streak), ep["pileup"], ep["poisson"] (False: expected counts,
+    float32, instead of photon counts)."""
+    on = lambda k: ep.get(k, True)  # noqa: E731
     import torch
     import torch.nn.functional as F
     from pipeline.sim.spectra import BAND_MID
@@ -432,6 +438,8 @@ def observe_torch(rng, rate, ep: dict, nh: float = 0.0, device: str = "cuda"):
                                          ep.get("chips"), ep.get("rows"))
     exposure = frac * ep["livetime"]
     g_fi, g_bi = soft_gain(ep["year"]), soft_gain(ep["year"], bi=True)
+    if not on("gain"):
+        g_fi, g_bi = np.ones(8), np.ones(8)
     bi_t = torch.as_tensor(bi, device=device)
     mu = torch.empty_like(rate_t)
     # The PSF width map and its place among the blur levels, on the GPU (was ~7 ms of numpy a band). The
@@ -439,9 +447,12 @@ def observe_torch(rng, rate, ep: dict, nh: float = 0.0, device: str = "cuda"):
     # spaced in log width, so np.interp over them is a straight formula.
     off_t = torch.as_tensor(off, device=device)
     o_lo, o_hi = float(off.min()), float(off.max())
-    if BATCHED_BLUR:
+    if not on("psf"):
+        mu = rate_t * torch.where(bi_t[None], torch.as_tensor(np.asarray(g_bi, np.float32), device=device)[:, None, None],
+                                  torch.as_tensor(np.asarray(g_fi, np.float32), device=device)[:, None, None])
+    elif BATCHED_BLUR:
         mu = _psf_batched(rate_t, off_t, o_lo, o_hi, nh, bi_t, g_fi, g_bi)
-    for b in range(0 if not BATCHED_BLUR else 8, 8):
+    for b in range(0 if (not BATCHED_BLUR and on("psf")) else 8, 8):
         r = rate_t[b][None]
         f = min(0.08 * nh * BAND_MID[b] ** -2.0, 0.6)
         src = (1 - f) * r + f * _t_blur(r, 60.0) if f >= 1e-3 else r
@@ -461,25 +472,31 @@ def observe_torch(rng, rate, ep: dict, nh: float = 0.0, device: str = "cuda"):
         sky = 0.96 * sky + 0.04 * _t_blur(r, 10.0)[0]
         mu[b] = sky * torch.where(bi_t, float(g_bi[b]), float(g_fi[b]))
     resid = rng.normal(0, 0.15, 2)
-    mu = _t_shift(mu, float(resid[0]), float(resid[1]))
+    if on("resid"):
+        mu = _t_shift(mu, float(resid[0]), float(resid[1]))
     exp_t = torch.as_tensor(exposure.astype(np.float32), device=device)
     bk = torch.as_tensor(BKG.astype(np.float32), device=device)[:, None, None] * float(ep.get("bkg_scale", 1.0))
-    mu = mu * exp_t + bk * torch.where(bi_t, BKG_BI, 1.0)[None] * exp_t
+    mu = mu * exp_t + (bk * torch.where(bi_t, BKG_BI, 1.0)[None] * exp_t if on("bkg") else 0)
     t_row = 40e-6 / ep["frametime"]
-    if float(mu.max()) * t_row * n > 0.05:
+    if on("streak") and float(mu.max()) * t_row * n > 0.05:
         ang = np.degrees(pinfo_roll(pinfo))
         rot = _t_rotate(mu, -ang)
         streak = (rot.sum(1, keepdim=True) * t_row).expand_as(rot).contiguous()
         mu = mu + _t_rotate(streak, ang).clamp_min(0) * (exp_t > 0)
     frames = max(1.0, ep["livetime"] / ep["frametime"])
     lam = F.avg_pool2d(mu.sum(0)[None, None], 3, 1, 1, count_include_pad=False)[0, 0] * 9 / frames
-    keep = torch.exp(-lam)
-    moved = mu * lam * torch.exp(-lam) * 0.3
-    mu = mu * keep
-    for b in range(8):
-        mu[min(b + 2, 7)] += moved[b]
+    if on("pileup"):
+        keep = torch.exp(-lam)
+        moved = mu * lam * torch.exp(-lam) * 0.3
+        mu = mu * keep
+        for b in range(8):
+            mu[min(b + 2, 7)] += moved[b]
     g = torch.Generator(device=device)
     g.manual_seed(int(rng.integers(2 ** 62)))
+    if not on("poisson"):  # expected counts
+        info = dict(**pinfo, resid_px=resid.tolist())
+        return (mu.clamp_min(0).cpu().numpy().astype(np.float32), exposure.astype(np.float32), off.astype(np.float16),
+                ccd, (lam / 9).cpu().numpy().astype(np.float16), info)
     counts = torch.poisson(mu.clamp_min(0), generator=g)
     per_frame = F.avg_pool2d(counts.sum(0)[None, None], 3, 1, 1, count_include_pad=False)[0, 0] * 9 / frames
     info = dict(**pinfo, resid_px=resid.tolist())

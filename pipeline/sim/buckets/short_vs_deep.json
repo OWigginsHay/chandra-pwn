@@ -1,0 +1,6 @@
+{"name": "short_vs_deep",
+ "about": "X: a real set-up at a tenth of its exposure. Y: the same pointing at 300 ks. Plus truth.",
+ "streams": {
+  "x": {"kind": "chandra", "setup": "real", "livetime_scale": 0.1},
+  "y": {"kind": "chandra", "same_setup_as": "x", "livetime": 300000},
+  "truth": {"kind": "truth"}}}

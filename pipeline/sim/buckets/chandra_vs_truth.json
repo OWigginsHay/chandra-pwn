@@ -1,0 +1,5 @@
+{"name": "chandra_vs_truth",
+ "about": "X: a realistic Chandra frame (real set-ups). Y: the truth it was observed from.",
+ "streams": {
+  "x": {"kind": "chandra", "setup": "real"},
+  "truth": {"kind": "truth"}}}

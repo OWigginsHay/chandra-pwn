@@ -126,18 +126,65 @@ Different footprints are handled by masking. Each epoch's coverage comes from it
 
 Two scores are reported for the held-out fields. "vs_s3" compares with the 3 px baseline the network starts from. "vs_best" compares with the linear baseline at whichever smoothing suits that field best, so a network that only sharpens images scores about 0 there.
 
-## Pulsar wind nebula simulator
+## Pulsar wind nebula simulator and ML datasets
 
-`pipeline/sim/hybrid/` is an in-house GPU simulator of pulsar wind nebulae that produces synthetic Chandra data for
-training. It runs special-relativistic MHD in custom CUDA kernels (compiled at run time with NVRTC through PyTorch),
-with nested grids, a particle-acceleration model, and a renderer that turns the 3D state into 8 Chandra energy
-bands and simulated exposures.
+The simulator in `pipeline/sim/` serves two uses.
 
-Bulk training data, many short histories per hour on one GPU:
+**1. Modelling pulsar wind nebulae.** `pipeline/sim/hybrid/` runs special-relativistic MHD in custom CUDA kernels
+(compiled at run time with NVRTC through PyTorch), with nested grids and a particle-acceleration model. A renderer
+turns the 3D state into the sky in 8 Chandra energy bands. Notes and measurements: `pipeline/sim/hybrid/GOALS.md`,
+`pipeline/sim/PHYSICS.md`.
+
+**2. Building machine-learning datasets.** It works in two steps.
+
+Step 1 renders simulations. Each frame's truth (photons per second per pixel, 8 bands, before any instrument
+effect) is saved, with one realistic Chandra frame for a preview:
 
 ```powershell
 .venv\Scripts\python -m pipeline.sim.hybrid.fastgen 1000 1099 --tier fast --views 4 --years 20 --years-max 100
 ```
 
-Design notes, measurements and open questions are in `pipeline/sim/hybrid/GOALS.md` and `pipeline/sim/PHYSICS.md`.
+Step 2 observes that truth several ways at once and writes the results as matched streams ("buckets"). Every
+stream sees the same sky at the same dates, so any two streams form an X-Y pair:
+
+```powershell
+.venv\Scripts\python -m pipeline.sim.streams render pipeline/sim/buckets/short_vs_deep.json --src data/hybrid/fast/fast
+```
+
+A bucket config names its streams. Each stream is either the truth or a simulated Chandra observation with its
+own settings. The settings are: the observation set-up (real set-ups, one fixed set-up, or ideal on-axis),
+exposure, off-axis range, and each instrument effect on or off (blur, background, readout streak, pile-up,
+response fading, registration error, photon noise). A stream can share another stream's pointing, so
+"same observation, 10x the exposure" is one line. Examples are in `pipeline/sim/buckets/`:
+
+| Bucket | X | Y |
+|---|---|---|
+| `chandra_vs_truth` | realistic Chandra frame | truth |
+| `short_vs_deep` | real set-up at 1/10 exposure | same pointing at 300 ks |
+| `chandra_vs_ideal` | realistic Chandra frame | same pointing, no instrument effects, no noise |
+| `onaxis_vs_offaxis` | real set-ups 4 or more arcmin off-axis | on-axis 40 ks frame |
+
+Realistic set-ups come from 868 real Chandra observations: chips, subarray strips, frame times, exposure times,
+off-axis angles and background, measured in `pipeline/sim/REALISM.md`.
+
+Every Chandra stream has an exposure map. Pixels without exposure were not observed, so their 0 counts carry no
+information and must be left out of losses. `pipeline/ml/pairs.py` loads pairs with these masks and has masked
+losses:
+
+```python
+from pipeline.ml.pairs import PairDataset, masked_poisson_nll
+ds = PairDataset("short_vs_deep", x="x", y="y", crop=128)
+```
+
+Any Chandra stream can also be exported in the real-data format, so the real-data training uses it unchanged:
+
+```powershell
+.venv\Scripts\python -m pipeline.sim.streams export short_vs_deep x
+.venv\Scripts\python -m pipeline.ml.v4train --sim include
+```
+
+The truth is the sky as Chandra saw it at launch. Realistic streams include the loss of soft response over the
+mission, so late frames hold up to ~60% fewer soft photons than truth times exposure. Switch it off with
+`"gain": false` for a target that should match.
+
 Needs an NVIDIA GPU (developed on an RTX 3090) and PyTorch with CUDA.

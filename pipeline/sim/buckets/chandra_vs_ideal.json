@@ -1,0 +1,7 @@
+{"name": "chandra_vs_ideal",
+ "about": "X: a realistic Chandra frame. Y: the same pointing with no blur, background, streak, pile-up, response fading, registration error or photon noise (expected counts): a deconvolution and denoising target that keeps X's coverage.",
+ "streams": {
+  "x": {"kind": "chandra", "setup": "real"},
+  "y": {"kind": "chandra", "same_setup_as": "x", "psf": false, "bkg": false, "streak": false, "pileup": false,
+        "gain": false, "resid": false, "poisson": false},
+  "truth": {"kind": "truth"}}}
