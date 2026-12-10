@@ -258,7 +258,7 @@ def snapshot(sim):
 
 def run(name, n=128, t_spin=12.0, t_rec=10.0, dt_rec=0.32, log_every=200, wsm=0.0, ptot=0, hlld=0, keep_every=1,
         memory=None, store="f16", frame_dt=None, on_frame=None, checkpoint=False, nest=None, nest_rinj=None, two_way=False, nest_n=None, pert=None,
-        spin_n=None, **kw):
+        spin_n=None, nest_settle=0.0, **kw):
     """keep_every: write every k-th cube to disk (the SATA SSDs here sustain only ~10-40 MB/s, measured
     2026-12-09). memory: a dict that receives every cube in RAM, {k: array}, for rendering without the disk.
     store: "f16" (cube_###.npy) or "q8" (cube_###.npz, 8-bit, render.save_q).
@@ -317,6 +317,17 @@ def run(name, n=128, t_spin=12.0, t_rec=10.0, dt_rec=0.32, log_every=200, wsm=0.
                 import gc
                 gc.collect()
                 torch.cuda.empty_cache()  # build temporaries: an 8x level needs ~16 GB of the 24 at run time
+                if nest_settle > 0:  # let the fine levels grow their own shock before the first frame (fastgen mid)
+                    tz, t_end = time.time(), sim.t + nest_settle
+                    while sim.t < t_end - 1e-9:
+                        if pert:
+                            wpert.update(sim.t)
+                        top.step(dt_max=t_end - sim.t)
+                    t_spin += nest_settle
+                    t_next += nest_settle
+                    t_frame += nest_settle
+                    info["nest_settle"], info["seconds_settle"] = nest_settle, round(time.time() - tz, 1)
+                    print(f"nested levels settled for {nest_settle} code in {time.time() - tz:.1f} s", flush=True)
             tgt = min(t_next, t_frame)
             dt_max = tgt - sim.t if tgt - sim.t > 1e-9 else None
             ts = time.time()

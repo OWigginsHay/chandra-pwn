@@ -33,7 +33,10 @@ def _unit(rng):
     return v / np.linalg.norm(v)
 
 
-def draw(seed: int, physics: int = 2) -> dict:
+PRESETS = ("young", "physical", "crab")
+
+
+def draw(seed: int, physics: int = 2, preset: str | None = None) -> dict:
     """All random choices of one history. Ranges are guesses chosen to span Crab-, Vela- and B1509-like looks.
     physics=2 (2026-12-09): relativistic MHD and the particle law (strong-jump selection, re-acceleration). Its
     extra choices come from a second random stream, so the world and view of a seed match physics=1."""
@@ -71,7 +74,58 @@ def draw(seed: int, physics: int = 2) -> dict:
         flow.update(rel=1, diss=2, gamma_w=float(r2.uniform(4, 10)),
                     sigma=float(np.exp(r2.uniform(np.log(0.1), np.log(3.0)))))
         card["diss_par"] = [1.0, 0.5, 1000.0, 10.0, float(r2.uniform(0.0, 0.1))]
+    if preset == "crab":  # crab_card's flow and view (paper values), published size ratio, this seed's world
+        c = crab_card()
+        c["seed"] = card["seed"]
+        c["flow"]["world"]["seed"] = int(seed)
+        c["flow"]["R_n"] = 0.7
+        c["flow"]["R_ts"] = 0.7 / 13.0
+        c["view"]["comp_seed"] = int(seed) + 1
+        c["preset"] = preset
+        return c
+    if preset == "young":
+        _young(card, np.random.default_rng(int(seed) + 7_000_003), physics)
+    elif preset == "physical":
+        _physical(card, np.random.default_rng(int(seed) + 7_100_003))
+    elif preset is not None:
+        raise ValueError(f"preset must be one of {PRESETS}, not {preset!r}")
+    card["preset"] = preset
     return card
+
+
+def _physical(card, rng):
+    """Published size ratio (2026-12-10, for the nested fastgen tier "mid"): the nebula is 9-14 shock radii across
+    in radius (10-14 drawn), as in the Crab (Porth et al. 2013: R_ts / R_pwn ~ 0.08; pipeline/sim/evolve.py gives 0.073 at the
+    Crab's age). The default draw's 2-3.5 is a crushed, old nebula. The bubble is made bigger (0.55-0.8 of the box)
+    and the shock small; clouds inside the new bubble are dropped. Everything else keeps the default draw."""
+    f, w = card["flow"], card["flow"]["world"]
+    f["R_n"] = float(rng.uniform(0.55, 0.8))
+    f["R_ts"] = float(f["R_n"] / rng.uniform(10.0, 14.0))  # 0.039-0.08: inside the mid tier's finest level (0.125)
+    w["clouds"] = [c for c in w["clouds"] if np.linalg.norm(c[0]) - c[1] > f["R_n"] + 0.03]
+
+
+def _young(card: dict, rng, physics: int) -> None:
+    """Young, Crab-like (2026-12-10): a clean torus and jets in a roomy, calm nebula. The default draw spans messy,
+    crushed and middle-aged looks: a bubble only 2-3.5 shock radii across (backflow churns all of it), clumpy and
+    cloudy lopsided surroundings, and 10-45% thermal haze. Here: bubble 5-7 shock radii across (as much as one
+    grid holds with the shock still ~12 cells at the std tier; the real Crab is ~15-20, which needs nesting),
+    near-uniform surroundings, no clouds, no push, no kick, little thermal light, low shock sigma and strong
+    synchrotron cooling. Own random stream: the seed's other choices stay.
+    Tested on seed 3000 (std, 2026-12-10, data/hybrid/cloudtest*.png): thermal haze off or calm surroundings alone
+    barely changed the cloudy look. Shock sigma decides it: 0.88 gave a turbulent, wispy nebula, 0.1 an ordered
+    inclined torus around a compact core. Cooling 4 (was 0.19) pulled the X-rays in to the shock region.
+    EXPERIMENTAL, two known artefacts (4 seeds x 2 views): the bubble edge glows as bright shells or lobes (worst on
+    seed 3002; cooling 10 and sigma 0.3 did not remove it; cause not yet found), and at the std tier the shock
+    region renders blocky (about 12 cells across). Use --tier hq: the core becomes a ring."""
+    U = rng.uniform
+    f, w, v = card["flow"], card["flow"]["world"], card["view"]
+    f["R_ts"] = U(0.11, 0.14)
+    f["R_n"] = f["R_ts"] * U(5.0, 6.5)
+    w.update(clump_ln=U(0.05, 0.2), grad=U(0.0, 0.1), p_asym=0.0, kick=[0.0, 0.0, 0.0], clouds=[],
+             neb_off=(rng.normal(0, 0.02, 3)).tolist())
+    if physics >= 2:
+        f["sigma"] = float(np.exp(U(np.log(0.05), np.log(0.2))))
+    v.update(th_share=U(0.0, 0.05), psr_share=U(0.03, 0.1), k_cool=float(np.exp(U(np.log(1.5), np.log(4.0)))))
 
 
 def _bands3(r):

@@ -498,3 +498,61 @@ Do this after A and B, because those change the light without touching the flow.
     Skipping saved < 2% here anyway.
   * MH now runs with skipping (nested runs): 7-level Crab 1310 vs ~1590 ms per top step for RK2 (1.2x).
   * Fused renderer extended to nested levels: 7-level Crab zoom 400-560 ms -> 11-24 ms per render (18-57x).
+- 2026-12-10 why the default draw looks cloudy, and a young preset (measured on seed 3000, std, then 4 seeds):
+  * No thermal light or calm surroundings alone barely changed it. Shock sigma decides: 0.88 turbulent and wispy,
+    0.1 or 0.3 ordered (inclined torus around a compact core). The default physics-2 draw spans sigma 0.1-3 (log),
+    so ~80% of runs are in the turbulent range. Stronger cooling (4 vs 0.19) pulls X-rays in towards the shock.
+    Pictures: data/hybrid/cloudtest.png, cloudtest2.png, cloudtest3.png, young_preset.png.
+  * generate.draw(preset="young") / fastgen --preset young: bubble 5-6.5 shock radii (was 2-3.5), calm
+    surroundings, no clouds, thermal share 0-5%, sigma 0.05-0.2, cooling 1.5-4. EXPERIMENTAL: the bubble edge glows
+    as bright shells or lobes (cooling 10 and sigma 0.3 did not remove it; cause open: field piling up at the wall
+    is a guess), and the std-tier core is blocky (use hq). No clear jets yet in the tested seeds.
+- 2026-12-10 mid tier (fastgen --tier mid), autonomous session:
+  * fastgen 128^3 top grid + 3 two-way nested levels (half 0.5/0.25/0.125, 128^3 each: 2x/4x/8x), new preset
+    "physical" (nebula 10-14 shock radii, generate._physical; the mid tier uses it by default). backbone.run
+    nest_settle lets the levels grow their shock before frame 0. Shock radius ~26 cells on the finest level
+    (fast tier ~10). Time: 34-36 s per 26-yr history, 1 view, 40 frames (fast tier ~20 s, nested Crab ~2600 s).
+  * New scorer simcalib.py: calibrate.py's real-Crab statistics on fastgen truth frames (ideal photon noise,
+    pulsar blanked like the piled-up real one). Seed 3000:
+        real Crab        wisp 0.100  ps_slope -3.70  hard_sd 0.163  r50/R_ts 2.2  var(0.3-1.5 yr) 0.12
+        young std        wisp 2.07   ps_slope -2.87  hard_sd 0.137  r50/R_ts 0.9  var 0.07
+        mid (drawn)      wisp 0.105  ps_slope -3.26  hard_sd 0.285  r50/R_ts 3.0  var 0.46
+        mid calm s0.1    wisp 0.209  ps_slope -3.57  hard_sd 0.037  r50/R_ts 1.0  var 0.55
+        mid calm s1      wisp 0.138  ps_slope -3.10  hard_sd 0.034  r50/R_ts 2.1  var 0.65
+    Texture and power spectrum now match the real Crab; size is close. Main gap: year-to-year change 4-5x too
+    high (the whole nebula churns). Pictures: data/hybrid/mid_v1.png, mid_v2.png (sigma), mid_v3.png (calm).
+  * Why the mid tier flickers 4x too much (seed 3000, year-to-year rms change on 0.15 R_ts blocks, real Crab
+    0.08-0.11 at 0.5-5 R_ts; sim 0.46/0.51/0.30 at 0.5-1.5/1.5-3/3-5 R_ts):
+      - not a start-up transient (same in both halves; settling 80 R_ts/c instead of 12 changed nothing)
+      - shock size steady (+-5%); flow 2-10x faster than Kennel-Coroniti beyond the shock, mostly non-radial
+      - column of p B^Gamma s_w D^(Gamma+1) on the finest level changes only 14% per 0.67 yr
+      - Doppler off: 0.31; radiating share off: 0.43; both off: 0.27. No spectral cut-off (e_ts 1e5): 0.12/0.12/0.06
+      - cut-off scale e_ts/k^2 over 70x, and a lognormal E_cut spread per cell (render.AGE_SPREAD, 0.3/0.6 dex):
+        0.42-0.48. So the X-rays trace freshly energised plasma (tau ~ 0) that comes and goes in turbulent streams;
+        the cell's single energy-weighted age makes it binary. Open: an advected survival tracer, or calmer flow.
+      - sigma 0.01-3 and calm surroundings do not fix it (0.4-0.9). crab_card at mid tier (preset "crab"): 0.6-0.9.
+- 2026-12-10 why the Crab has no X-ray jet (saved 9-level crab1k8x, age 1014 yr):
+  * The flow makes one: polar outflow ~0.4c, axis pressure 3.6-4.3x the equator's at 1.5-5 R_ts. The emission
+    model hides it: particle age tau on the axis 2e3-7e3 vs 0.008-0.04 in the equator (gamma ~1.6e3 vs 5.7e8 in
+    physical units), so the axis emits no X-rays. Not the particle law or Doppler (variants: crab_emission_variants.png).
+  * Capping the age makes a jet appear to the lower left, where the real Crab's is (crab_age_cap.png).
+  * render.REACC (years, physical-unit renders only): in-place re-acceleration ceiling, tau_eff = tau tc/(tau+tc),
+    tc = REACC B^2. Jet appears for 0.6-20 yr alike (crab_reacc.png); default 20 yr. Not used in fastgen: with its
+    unitless cooling scale it switched cooling off (r50 5.2 R_ts, hardness gradient +0.68).
+  * Still off: the torus is less dominant than in the real Crab once the jet and outer nebula light up; a
+    counter-jet lobe to the upper right is as bright as the jet (real: much fainter).
+- 2026-12-10 moving Crab (snrmovie.py, crab1k8x/C forward 20 yr, 81 frames, REACC 20 yr): 1869 s (93 s per year).
+  The jet lights up and wobbles: by +5-15 yr it dominates the image (too bright against the torus), by +20 yr the
+  torus is back. Scores: wisp 0.090 (real 0.100), ps_slope -3.31 (-3.70), r50 28.8" (31.2"), var_in/out
+  0.41/0.53 (real 0.09/0.11). So the 9-level physical Crab flickers 4-5x too much as well: not a mid-tier issue.
+  Output: data/hybrid/realistic/crab1k8x-move (truth_timelapse.mp4, replay_crab-pulsar_v0.mp4; the replay holds
+  the last frame after +20 yr).
+- 2026-12-10 render.REACC_COOL (fastgen, re-acceleration within N cooling times at B_ref), mid seed 3000:
+        N        r50/R_ts  hard_grad  var_in  var_out
+        off      2.97      -0.43      0.49    0.30
+        10       3.65      -0.45      0.36    0.14
+        3        5.19      +0.48      0.10    0.04
+        1        5.21      +0.63      0.07    0.04      real Crab: 2.23  -0.21  0.09  0.11
+  A trade-off, not a fix: the flicker goes only when old plasma lights up, which makes the nebula too big and
+  harder outside. The real Crab is compact, softer outside and steady at once, so its fresh plasma must sit in a
+  steadier structure (the torus) than ours. Left off (default 0). Next lever: the flow near the shock.

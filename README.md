@@ -135,6 +135,21 @@ The simulator in `pipeline/sim/` serves two uses.
 turns the 3D state into the sky in 8 Chandra energy bands. Notes and measurements: `pipeline/sim/hybrid/GOALS.md`,
 `pipeline/sim/PHYSICS.md`.
 
+Generation modes, fastest first (one RTX 3090, one 26-year history):
+
+| Mode | How | Time |
+|---|---|---|
+| `fastgen --tier fast` | one 128³ grid | ~20 s (4 views) |
+| `fastgen --tier mid` | 128³ plus 3 nested levels around the shock, nebula at its published size (~12 shock radii) | ~35 s |
+| `fastgen --tier std` / `hq` | one 160³ / 224³ grid | ~45 s / ~100 s |
+| `snr.py` + `snrmovie.py` | the whole supernova remnant on 9 nested levels, physical units | ~1 h to grow, then ~100 s per year |
+
+`--preset young` (calm, roomy, low sigma), `physical` (published size ratio; the mid tier's default) and `crab`
+(the Crab card) change the random draw; `--set flow.sigma=0.1` overrides any card value.
+`python -m pipeline.sim.hybrid.simcalib DIR ...` scores histories against the real Crab's statistics.
+`python -m pipeline.sim.hybrid.snrmovie crab1k8x/C --keep 9 --years 20` renders a saved remnant run forward at
+Chandra's pixel scale, ready for `replay`.
+
 **2. Building machine-learning datasets.** It works in two steps.
 
 Step 1 renders simulations. Each frame's truth (photons per second per pixel, 8 bands, before any instrument
@@ -186,5 +201,13 @@ Any Chandra stream can also be exported in the real-data format, so the real-dat
 The truth is the sky as Chandra saw it at launch. Realistic streams include the loss of soft response over the
 mission, so late frames hold up to ~60% fewer soft photons than truth times exposure. Switch it off with
 `"gain": false` for a target that should match.
+
+To see a simulated nebula the way Chandra saw a real target, replay it on that target's real schedule. Every real
+visit's date, exposure, frame time, chips, subarray strip, roll and off-axis angle is applied, and the frames play
+back to back beside the real ones:
+
+```powershell
+.venv\Scripts\python -m pipeline.sim.replay data/hybrid/replay/std/s03000 crab-pulsar-20261206-024641
+```
 
 Needs an NVIDIA GPU (developed on an RTX 3090) and PyTorch with CUDA.

@@ -51,8 +51,13 @@ from pipeline.sim.hybrid import backbone as bb
 from pipeline.sim.hybrid import generate as g
 from pipeline.sim.hybrid.render import C_KMS, px_per_yr
 
-TIERS = dict(hq=(224, 128), std=(160, 96), fast=(128, 64))
-LOS = dict(hq=160, std=128, fast=96)  # samples per sight line: 96 vs 160 changed the total brightness 2.5%, 30% faster
+TIERS = dict(hq=(224, 128), std=(160, 96), fast=(128, 64), mid=(128, 96))
+LOS = dict(hq=160, std=128, fast=96, mid=128)  # samples per sight line: 96 vs 160 changed the total brightness 2.5%, 30% faster
+# mid (2026-12-10): the fast grid plus nested levels around the shock (backbone nest, two-way), so the nebula can
+# have its published size, ~12 shock radii (generate._physical, preset "physical"). Two-way nesting needs each level
+# to halve the cell size, so the levels are fixed boxes (half-widths, cells per side): 2x, 4x, 8x the top grid, the
+# finest about 1.5-3 shock radii wide. Wind sphere on the finest level and settling time in shock radii (R_ts / c).
+MID = dict(halves=(0.5, 0.25, 0.125), n=(128, 128, 128), rinj=0.33, settle_ts=float(os.environ.get("MID_SETTLE", 12.0)))
 
 
 def code_per_year(card):
@@ -85,7 +90,8 @@ class DataFrames(g.Live):
             self.h = self.size // 2  # whole frame: the same size for every history (real Chandra pixel scale)
             self._extra_setup(info)
         y = self.sky0.year0 + t * self.yr
-        r = self.field.add_to(self.sky0.rate_state(bb.state(sim)), y)
+        self.lv = [(bb.state(f), h) for f, h in sim._levels()] if hasattr(sim, "_levels") else None
+        r = self.field.add_to(self.sky0.rate_state(bb.state(sim), self.lv), y)
         if self.i == self.frames // 2:
             self.mid = (r, y)
         rc = g._crop(r, self.h, out=2 * self.h)
@@ -114,7 +120,7 @@ class DataFrames(g.Live):
             C = bb.state(sim)
             for e in self.extra:
                 v, sky, field, rng, ra, co = e
-                rv = field.add_to(sky.rate_state(C), y)
+                rv = field.add_to(sky.rate_state(C, self.lv), y)
                 ra.append(np.asarray(rv, dtype=np.float16))
                 cv = self._observe(self.extra.index(e) + 1, rv, y, sky.nh)
                 co.append(np.clip(cv, 0, 65535).astype(np.uint16))
@@ -157,6 +163,9 @@ class DataFrames(g.Live):
                      kt0=float(np.exp(U(np.log(0.3), np.log(1.5)))),
                      mixes=rng.choice(g.MIXES, 2, replace=False).tolist(), comp_seed=int(rng.integers(1 << 30)),
                      psr_share=U(0.02, 0.1), rate_total=float(np.exp(U(np.log(5), np.log(80)))))
+            if self.card.get("preset") == "young":  # keep the preset's low thermal share (generate._young)
+                v["th_share"] = U(0.0, 0.05)
+                v["k_cool"] = float(np.exp(U(np.log(1.5), np.log(4.0))))
             sky = HybridSky(self.name, n=self.size, meta=dict(info, times=[0.0]), **v)
             field = FieldSources(np.random.default_rng(int(rng.integers(1 << 30))), self.size, sky.nh, sky.rate_total)
             self.extra.append([v, sky, field, rng, [], []])
@@ -197,9 +206,18 @@ class DataFrames(g.Live):
         return self.out / "hero.png"
 
 
-def one(seed, tier, years, frames, out_root, views=1, movie=False, saver=None):
+def one(seed, tier, years, frames, out_root, views=1, movie=False, saver=None, preset=None, over=()):
     n, spin_n = TIERS[tier]
-    card = g.draw(seed, 2)
+    if tier == "mid" and preset is None:
+        preset = "physical"
+    card = g.draw(seed, 2, preset)
+    for kv in over:  # --set flow.sigma=0.1 view.k_cool=2 (tests)
+        k, v = kv.split("=", 1)
+        *path, key = k.split(".")
+        d = card
+        for p in path:
+            d = d[p]
+        d[key] = json.loads(v)
     if card.get("diss_par"):
         import pipeline.sim.hybrid.mhd_cuda as mc
         mc.DISS_PAR = tuple(card["diss_par"])
@@ -208,9 +226,17 @@ def one(seed, tier, years, frames, out_root, views=1, movie=False, saver=None):
     t_rec = years * code_per_year(card)
     t0 = time.time()
     live = DataFrames(card, name, frames, size=256, views=views, movie=movie, saver=saver)
-    bb.run(name, n=n, t_spin=12.0, t_rec=t_rec, dt_rec=t_rec, log_every=10 ** 9, ptot=1, breg=1, r_inj_cells=n / 24,
+    nk = {}
+    r_inj_cells = n / 24
+    if tier == "mid":  # nested levels around the shock (MID); the top grid's wind sphere stays inside the shock
+        R = card["flow"]["R_ts"]
+        nk = dict(nest=list(MID["halves"]), nest_n=list(MID["n"]), nest_rinj=MID["rinj"] * R,
+                  two_way=True, nest_settle=MID["settle_ts"] * R)
+        r_inj_cells = min(n / 24, max(2.5, 0.6 * R * n / 2))
+        card["nest"] = nk
+    bb.run(name, n=n, t_spin=12.0, t_rec=t_rec, dt_rec=t_rec, log_every=10 ** 9, ptot=1, breg=1, r_inj_cells=r_inj_cells,
            store="none", checkpoint=False, frame_dt=t_rec / (frames - 1) * 0.9999, on_frame=live, spin_n=spin_n,
-           **card["flow"])
+           **nk, **card["flow"])
     with torch.no_grad():
         live.finish()
     sec = time.time() - t0
@@ -235,7 +261,9 @@ def main():
     ap.add_argument("--out", default="fast")
     ap.add_argument("--integ", default="mh", choices=["rk2", "vl2", "mh"], help="time integrator (mhd_cuda.INTEG); mh: MUSCL-Hancock, 1.25x faster per step and closer to the 224^3 answer at low resolution (2026-12-10)")
     ap.add_argument("--cfl", type=float, default=0.3, help="Courant number (backbone.CFL; 0.3 is the stability limit)")
+    ap.add_argument("--preset", choices=g.PRESETS, help="young: Crab-like, roomy calm nebula with a clean torus and jets (generate._young)")
     ap.add_argument("--fixed-obs", action="store_true", help="old observation: one set-up per view, 40 ks every frame")
+    ap.add_argument("--set", nargs="*", default=[], help="override card values, e.g. flow.sigma=0.1 view.k_cool=2")
     ap.add_argument("--worker", type=int, default=-1, help=argparse.SUPPRESS)
     a = ap.parse_args()
     global REAL_OBS
@@ -265,7 +293,7 @@ def main():
     for s in mine:
         yrs = a.years if a.years_max <= a.years else float(np.random.default_rng(s + 99).uniform(a.years, a.years_max))
         try:
-            one(s, a.tier, yrs, a.frames, a.out, a.views, a.movie, saver)
+            one(s, a.tier, yrs, a.frames, a.out, a.views, a.movie, saver, a.preset, a.set)
         except Exception as e:  # one bad draw must not stop the batch
             print(f"FAILED {s}: {e!r}", flush=True)
         torch.cuda.empty_cache()

@@ -75,7 +75,7 @@ __device__ __forceinline__ float nan0(float a, float nanv, float posv) {
 }
 extern "C" __global__ void emit_box(const float* __restrict__ C, int D, int H, int W, int nch,
         const float* __restrict__ g, int L, int m, float ds, float nx, float ny, float nz,
-        const float* __restrict__ R, float g0, float vmax, float bref, float e_ts, float kc,
+        const float* __restrict__ R, float g0, float vmax, float bref, float e_ts, float kc, float reacc,
         float fsyn, float ginj, float cool, float bG, float lec0, float dlec,
         const float* __restrict__ comp, int cn, const float* __restrict__ TH0, const float* __restrict__ TH1,
         const float* __restrict__ A0, const float* __restrict__ A1, float kt0, float T_ref, float lkt0, float dlkt,
@@ -114,6 +114,10 @@ extern "C" __global__ void emit_box(const float* __restrict__ C, int D, int H, i
         const float Bx = F[4], By = F[5], Bz = F[6];
         const float Bn = Bx * nx + By * ny + Bz * nz;
         float Bp, Dp;
+        float tau_e = tau;
+#if REACC_ON
+        { const float tc = reacc * (Bx * Bx + By * By + Bz * Bz); tau_e = tau * tc / (tau + tc + 1e-30f); }
+#endif
 #if REL
         {
             const float vv = fmaxf(sqrtf(vx * vx + vy * vy + vz * vz), 1e-9f);
@@ -141,12 +145,12 @@ extern "C" __global__ void emit_box(const float* __restrict__ C, int D, int H, i
 #if PHYS
         amp *= fsyn;
         {
-            const float gm = 1.f / (1.f / ginj + cool * tau);
+            const float gm = 1.f / (1.f / ginj + cool * tau_e);
             ec = 1.74e-11f * gm * gm * Bp * bG * Dp;
             amp *= __expf(-0.5f * fminf(fmaxf(1.f / fmaxf(ec, 1e-30f) - 1.f / exp10f(lec0), 0.f), 80.f));
         }
 #else
-        { const float q = 1.f + kc * tau; ec = e_ts * Dp * (Bp / bref) / (q * q); }
+        { const float q = 1.f + kc * tau_e; ec = e_ts * Dp * (Bp / bref) / (q * q); }
 #endif
         ec = nan0(ec, 1e-6f, 1e6f);
         amp = nan0(amp, 0.f, 0.f) * ds;
@@ -193,6 +197,21 @@ extern "C" __global__ void emit_box(const float* __restrict__ C, int D, int H, i
 """
 _EMIT_K = {}
 FUSED_EMIT = True  # False: the torch reference path everywhere
+# Sub-grid electron ages (2026-12-10): a cell holds one cooling tracer, so its X-ray cut-off E_cut is one number,
+# and a cut-off near the Chandra band switches the cell on or off. Real cells mix electrons of many ages (turbulent
+# mixing, different streamlines). AGE_SPREAD is the spread of log10 E_cut (dex) the band response is averaged over.
+import os as _os
+AGE_SPREAD = float(_os.environ.get("AGE_SPREAD", 0.0))
+# In-place re-acceleration (2026-12-10): turbulence and reconnection (kinking jets, the torus) keep re-energising the
+# pairs, so their energy-weighted age cannot grow much past the cooling of one re-acceleration time: tau_eff =
+# tau tc / (tau + tc), tc = (REACC in code time) * B^2. REACC is in years. Measured on the saved Crab (crab1k8x): the
+# polar outflow has 4x the equator's pressure but particle ages ~1e5x older, so without it the jets are dark; with
+# 0.6-20 yr a jet appears where the real one is (scan: data/hybrid/crab_reacc.png). Default 20 yr (the weakest
+# tested; about an X-ray cooling time in a Crab-like field). REACC=0 in the environment: off.
+REACC = float(_os.environ.get("REACC", 20.0))
+# The same ceiling for unitless renders (fastgen: cooling strength k, field scale B_ref), in cooling times: k tau_eff
+# <= REACC_COOL (B / B_ref)^2, i.e. re-acceleration within REACC_COOL cooling times at the reference field. 0 = off.
+REACC_COOL = float(_os.environ.get("REACC_COOL", 0.0))
 
 
 def px_per_yr(v_kms, d_pc, pix=0.492):
@@ -216,6 +235,11 @@ class HybridSky:
         self.ppc = ts_px / self.meta["R_ts"]  # sky px per code length
         self.yr_code = px_per_yr(C_KMS, d_pc) / self.ppc  # code time per year
         self.ppc *= zoom  # magnify the image only (quick tests): the time scale above is unchanged
+        u_ = self.meta.get("units") or {}
+        # years -> code time. Physical units only (snr runs): with fastgen's free cooling scale k (no units) a ceiling in
+        # years switched cooling off entirely (seed 3000 mid: r50 3.0 -> 5.2 R_ts, hardness gradient sign flipped).
+        self.reacc = REACC / u_["T_yr"] if u_.get("T_yr") else 0.0
+        self.reacc_cool = 0.0 if u_.get("T_yr") else REACC_COOL  # unitless: set once B_ref is known (_set_reacc)
         self.year0, self.inc, self.pa = year0, np.radians(inc_deg), np.radians(pa_deg)
         self.g0, self.e_ts, self.k, self.psr_share, self.los, self.dev = gamma0, e_ts, k_cool, psr_share, los, dev
         self.kind = "hybrid-" + name
@@ -225,7 +249,15 @@ class HybridSky:
         f = spectra.AREA * spectra.absorb(nh) * spectra.DE
         b = spectra._band
         ok = (b >= 0) & (b < 8)
-        R = np.stack([np.bincount(b[ok], (E ** -gamma0 * np.exp(-E / 10 ** le) * f)[ok], minlength=8) for le in self.lec], 1)
+        def resp(le):
+            return np.bincount(b[ok], (E ** -gamma0 * np.exp(-E / 10 ** le) * f)[ok], minlength=8)
+        if AGE_SPREAD > 0:  # electrons of mixed ages in one cell: average over a lognormal spread of E_cut
+            xs = np.linspace(-2.5, 2.5, 11) * AGE_SPREAD
+            w = np.exp(-0.5 * (xs / AGE_SPREAD) ** 2)
+            w /= w.sum()
+            R = np.stack([sum(wk * resp(le + xk) for wk, xk in zip(w, xs)) for le in self.lec], 1)
+        else:
+            R = np.stack([resp(le) for le in self.lec], 1)
         self.R = torch.tensor(R / R[:, -1].sum(), dtype=torch.float32, device=dev)  # (8, nE)
         self.Rsum = float(R[:, -1].sum())  # detected photons (area-weighted) of E^-gamma0 per keV at 1 keV
         self.psr = torch.tensor(spectra.to_bands(E ** -1.6, nh), dtype=torch.float32, device=dev)
@@ -291,6 +323,10 @@ class HybridSky:
             tab = spectra.Tables(self.nh)
             self.THabs = [torch.tensor([float((spectra.thermal(k, m) * f)[ok].sum()) * 2.07e-11 for k in tab.KTS],
                                        dtype=torch.float32, device=self.dev) for m in self.mixes]
+
+    def _set_reacc(self):
+        if self.reacc_cool > 0 and not self.phys and self._bref:
+            self.reacc = self.reacc_cool / (max(self.k, 1e-12) * self._bref ** 2)
 
     def params(self):
         return dict(kind=self.kind, arch="hybrid", d_pc=self.d, nh=self.nh, rate=self.rate_total,
@@ -387,12 +423,16 @@ class HybridSky:
                 ins = (gs[0].abs() < hl * (1 - 2.0 / Cl.shape[-1])).all(-1)
                 F = torch.where(ins[None], Ff, F)
             p, v, B, sw, tau = F[0], F[1:4], F[4:7], F[7].clamp(0, 1), F[8].clamp(min=0)
+            if self.reacc > 0:  # re-acceleration ceiling on the particle age (REACC above)
+                tc = self.reacc * (B ** 2).sum(0)
+                tau = tau * tc / (tau + tc + 1e-30)
             Bn = (B * nvec[:, None, None, None]).sum(0)
             Bp = torch.sqrt(((B - Bn * nvec[:, None, None, None]) ** 2).sum(0).clamp(min=1e-12))
             if Bref is None:  # field scale of the cut-off: fixed by the first state rendered, so frames compare
                 if self._bref is None:
                     self._bref = float(torch.sqrt((C[4:7].float() ** 2).sum(0))[C[7] > 0.5].median()) if (C[7] > 0.5).any() else 1.0
                 Bref = self._bref
+                self._set_reacc()
             if self.rel:
                 # Relativistic flow (rel=1): true Doppler factor and the field in the plasma frame, the one the
                 # electrons radiate in (Del Zanna et al. 2006 eq. 5, Lyutikov et al. 2016, paper):
@@ -472,16 +512,18 @@ class HybridSky:
         passes = [(g, ds, -1)] + [self._sample_grid(round(1.74 * hl, 6))[0::3] + (i,) for i, (Cl, hl) in enumerate(lv)]
         thermal = self.th_share > 0 and C.shape[0] >= 10
         nkt = int(self.lkt[2]) if thermal else 2
-        key = (nch, int(self.rel), int(self.phys), int(thermal), len(self.lec), nkt)
+        if self._bref is None:  # field scale of the cut-off: fixed by the first state rendered (as the torch path)
+            self._bref = float(torch.sqrt((C[4:7].float() ** 2).sum(0))[C[7] > 0.5].median()) if (C[7] > 0.5).any() else 1.0
+        self._set_reacc()
+        key = (nch, int(self.rel), int(self.phys), int(thermal), len(self.lec), nkt, self.reacc > 0)
         if key not in _EMIT_K:
             cu = _Cuda()
-            src = (f"#define NCH {nch}\n#define REL {int(self.rel)}\n#define PHYS {int(self.phys)}\n"
+            src = (f"#define REACC_ON {int(self.reacc > 0)}\n"
+                   f"#define NCH {nch}\n#define REL {int(self.rel)}\n#define PHYS {int(self.phys)}\n"
                    f"#define THERMAL {int(thermal)}\n#define NE {len(self.lec)}\n#define NKT {nkt}\n" + EMIT_SRC)
             cu.fns = cu.compile(src, ["emit_box"])
             _EMIT_K[key] = cu
         cu = _EMIT_K[key]
-        if self._bref is None:  # field scale of the cut-off: fixed by the first state rendered (as the torch path)
-            self._bref = float(torch.sqrt((C[4:7].float() ** 2).sum(0))[C[7] > 0.5].median()) if (C[7] > 0.5).any() else 1.0
         if not hasattr(self, "_fz"):
             self._fz = torch.zeros(16, device=self.dev)
         out = torch.zeros((8, m, m), device=self.dev)
@@ -498,7 +540,7 @@ class HybridSky:
           cu.launch(cu.fns["emit_box"], ((m + 31) // 32, (m + 3) // 4, 1), (32, 4, 1), [
             Ci, int(C.shape[1]), int(C.shape[2]), int(C.shape[3]), int(nch),
             gp[0].contiguous(), int(gp.shape[1]), int(m), float(dsp), *map(float, n3),
-            self.R.contiguous(), float(self.g0), float(self.vmax), float(self._bref), float(self.e_ts), float(self.k),
+            self.R.contiguous(), float(self.g0), float(self.vmax), float(self._bref), float(self.e_ts), float(self.k), float(self.reacc),
             f("fsyn"), f("GINJ", 1.0), f("cool"), f("bG"), float(self.lec[0]), float(self.lec[1] - self.lec[0]),
             comp, int(comp.shape[-1]) if thermal else 1, TH0, TH1, A0, A1,
             float(self.kt0), f("T_ref", 1.0), float(self.lkt[0]) if thermal else 0.0, float(self.lkt[1]) if thermal else 1.0,
